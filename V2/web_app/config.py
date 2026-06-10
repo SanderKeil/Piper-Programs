@@ -22,3 +22,13 @@ DEFAULT_GRIPPER_EFFORT = 1000
 CAN_INTERFACE = "can0"
 HEARTBEAT_RATE = 50  # Hz
 HEARTBEAT_INTERVAL = 1.0 / HEARTBEAT_RATE
+
+# Gemini Vision API
+import os
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+try:
+    from secret_config import GEMINI_API_KEY
+except ImportError:
+    pass
+
+GEMINI_MODEL = "gemini-2.5-flash"

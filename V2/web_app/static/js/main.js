@@ -467,6 +467,82 @@ function addGripperAction(val) {
     addToCurrentContext(action);
 }
 
+function addVisionCheck() {
+    const item = {
+        type: 'vision_check',
+        name: 'Vision Check',
+        prompt: '',
+        retry_delay: 2000,
+        max_retries: 10,
+        true_examples: [],
+        false_examples: [],
+        duration: 0
+    };
+    addToCurrentContext(item);
+}
+
+async function testVisionCheck(item, resultEl) {
+    if (!item.prompt) {
+        resultEl.textContent = '⚠ No prompt set';
+        resultEl.style.color = '#f0ad4e';
+        return;
+    }
+    resultEl.textContent = '⏳ Checking...';
+    resultEl.style.color = '#aaa';
+    try {
+        const res = await fetch('/api/vision_check', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                prompt: item.prompt,
+                true_examples: item.true_examples || [],
+                false_examples: item.false_examples || []
+            })
+        });
+        const data = await res.json();
+        if (data.success) {
+            resultEl.textContent = data.result ? '✅ TRUE' : '❌ FALSE';
+            resultEl.style.color = data.result ? '#5cb85c' : '#d9534f';
+            resultEl.title = `Raw: ${data.raw_response}`;
+        } else {
+            resultEl.textContent = '⚠ ' + data.message;
+            resultEl.style.color = '#f0ad4e';
+        }
+    } catch (e) {
+        resultEl.textContent = '⚠ Request failed';
+        resultEl.style.color = '#d9534f';
+    }
+}
+
+// Helper to resize image to max 640px width before saving (to keep sequence file small)
+function resizeImageBase64(file, callback) {
+    const reader = new FileReader();
+    reader.onload = function (e) {
+        const img = new Image();
+        img.onload = function () {
+            const canvas = document.createElement('canvas');
+            let width = img.width;
+            let height = img.height;
+            const maxWidth = 640;
+
+            if (width > maxWidth) {
+                height = Math.round((height * maxWidth) / width);
+                width = maxWidth;
+            }
+
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, width, height);
+
+            // returning as jpeg quality 0.7 for optimal size
+            callback(canvas.toDataURL('image/jpeg', 0.7));
+        };
+        img.src = e.target.result;
+    };
+    reader.readAsDataURL(file);
+}
+
 function addToCurrentContext(item) {
     saveState();
     if (selectionSet.size > 0) {
@@ -697,13 +773,13 @@ function renderRecursive(items, container, pathPrefix) {
             img.style.objectFit = 'contain';
 
             imgCol.appendChild(img);
+        } else if (item.type === 'vision_check') {
+            const icon = document.createElement('div');
+            icon.className = 'vision-check-icon';
+            icon.textContent = '👁';
+            imgCol.appendChild(icon);
         } else if (item.type === 'gripper') {
-            // Optional: Icon for gripper?
-            // For now just empty or small spacer?
-            // Or keep standard layout for non-pose items?
-            // User only mentioned "pose" parameters spilling.
-            // But consistency is good.
-            // Let's make a placeholder for alignment if desired, or just let it be.
+            // placeholder for alignment
         }
 
         // --- Content Column ---
@@ -746,8 +822,8 @@ function renderRecursive(items, container, pathPrefix) {
             li.appendChild(toggle);
         }
 
-        // Add Image Col if Pose
-        if (item.type === 'pose') li.appendChild(imgCol);
+        // Add Image Col if Pose or Vision Check
+        if (item.type === 'pose' || item.type === 'vision_check') li.appendChild(imgCol);
 
         // Name Input
         const inputName = document.createElement('input');
@@ -848,7 +924,7 @@ function renderRecursive(items, container, pathPrefix) {
             addLbl('Spd:', row2);
             const inputSpeed = document.createElement('input');
             inputSpeed.type = 'number';
-            inputSpeed.className = 'pose-name'; // reuse style but override width
+            inputSpeed.className = 'pose-name';
             inputSpeed.value = item.speed;
             inputSpeed.style.width = '40px';
             inputSpeed.style.fontSize = '0.9em';
@@ -873,7 +949,7 @@ function renderRecursive(items, container, pathPrefix) {
         }
 
         // Wait Time
-        if (item.type !== 'folder') {
+        if (item.type !== 'folder' && item.type !== 'vision_check') {
             addLbl(item.type === 'pose' ? 'Wait:' : 'Dur:', row2);
             const inputDur = document.createElement('input');
             inputDur.type = 'number';
@@ -892,6 +968,214 @@ function renderRecursive(items, container, pathPrefix) {
         contentCol.appendChild(row1);
         if (item.type === 'pose') {
             contentCol.appendChild(row2);
+        } else if (item.type === 'vision_check') {
+            // Row 2: Prompt input
+            const promptRow = document.createElement('div');
+            promptRow.style.display = 'flex';
+            promptRow.style.alignItems = 'center';
+            promptRow.style.gap = '8px';
+            promptRow.style.width = '100%';
+
+            addLbl('Prompt:', promptRow);
+            const inputPrompt = document.createElement('input');
+            inputPrompt.type = 'text';
+            inputPrompt.className = 'pose-name vision-prompt';
+            inputPrompt.value = item.prompt || '';
+            inputPrompt.placeholder = 'e.g. Is there pasta in the bowl?';
+            inputPrompt.onchange = (e) => {
+                saveState();
+                item.prompt = e.target.value;
+            };
+            inputPrompt.addEventListener('mousedown', (e) => e.stopPropagation());
+            inputPrompt.addEventListener('click', (e) => e.stopPropagation());
+            inputPrompt.ondragstart = (e) => { e.preventDefault(); e.stopPropagation(); };
+            promptRow.appendChild(inputPrompt);
+            contentCol.appendChild(promptRow);
+
+            // Row 3: Retry settings + Test Now
+            const row3 = document.createElement('div');
+            row3.style.display = 'flex';
+            row3.style.alignItems = 'center';
+            row3.style.gap = '8px';
+            row3.style.fontSize = '0.9em';
+            row3.style.color = '#ccc';
+
+            addLbl('Delay:', row3);
+            const inputDelay = document.createElement('input');
+            inputDelay.type = 'number';
+            inputDelay.className = 'pose-name';
+            inputDelay.value = item.retry_delay;
+            inputDelay.style.width = '55px';
+            inputDelay.style.fontSize = '0.9em';
+            inputDelay.title = 'Retry delay (ms)';
+            inputDelay.onchange = (e) => {
+                saveState();
+                item.retry_delay = parseInt(e.target.value);
+            };
+            row3.appendChild(inputDelay);
+            addLbl('ms', row3);
+
+            addLbl('Max:', row3);
+            const inputMax = document.createElement('input');
+            inputMax.type = 'number';
+            inputMax.className = 'pose-name';
+            inputMax.value = item.max_retries;
+            inputMax.style.width = '40px';
+            inputMax.style.fontSize = '0.9em';
+            inputMax.title = 'Max retries';
+            inputMax.onchange = (e) => {
+                saveState();
+                item.max_retries = parseInt(e.target.value);
+            };
+            row3.appendChild(inputMax);
+
+            // Test Now button
+            const btnTest = document.createElement('button');
+            btnTest.className = 'btn-sm secondary';
+            btnTest.textContent = '🧪 Test';
+            btnTest.style.marginLeft = '5px';
+            const resultSpan = document.createElement('span');
+            resultSpan.className = 'vision-result';
+            resultSpan.style.marginLeft = '5px';
+            resultSpan.style.fontSize = '0.85em';
+            btnTest.onclick = async (e) => {
+                e.stopPropagation();
+                await testVisionCheck(item, resultSpan);
+            };
+            row3.appendChild(btnTest);
+            row3.appendChild(resultSpan);
+
+            contentCol.appendChild(row3);
+
+            // Row 4: Examples (Few-Shot)
+            const row4 = document.createElement('div');
+            row4.style.display = 'flex';
+            row4.style.flexDirection = 'column';
+            row4.style.gap = '5px';
+            row4.style.marginTop = '5px';
+            row4.style.padding = '8px';
+            row4.style.backgroundColor = 'rgba(0,0,0,0.2)';
+            row4.style.borderRadius = '4px';
+
+            const exampleHeader = document.createElement('div');
+            exampleHeader.style.display = 'flex';
+            exampleHeader.style.justifyContent = 'space-between';
+            exampleHeader.style.alignItems = 'center';
+            exampleHeader.style.fontSize = '0.85em';
+            exampleHeader.style.color = '#ccc';
+            exampleHeader.textContent = 'Few-Shot Examples (Optional):';
+
+            const btnGroup = document.createElement('div');
+            btnGroup.style.display = 'flex';
+            btnGroup.style.gap = '5px';
+
+            const addTrueBtn = document.createElement('button');
+            addTrueBtn.className = 'btn-sm';
+            addTrueBtn.style.padding = '2px 8px';
+            addTrueBtn.style.backgroundColor = '#2d5a2d';
+            addTrueBtn.style.color = 'white';
+            addTrueBtn.textContent = '+ True';
+            const trueInput = document.createElement('input');
+            trueInput.type = 'file';
+            trueInput.accept = 'image/*';
+            trueInput.style.display = 'none';
+            addTrueBtn.onclick = (e) => { e.stopPropagation(); trueInput.click(); };
+            trueInput.onchange = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                resizeImageBase64(file, (dataUrl) => {
+                    if (!item.true_examples) item.true_examples = [];
+                    item.true_examples.push(dataUrl);
+                    saveState();
+                    renderPoseList();
+                });
+            };
+            btnGroup.appendChild(addTrueBtn);
+            btnGroup.appendChild(trueInput);
+
+            const addFalseBtn = document.createElement('button');
+            addFalseBtn.className = 'btn-sm';
+            addFalseBtn.style.padding = '2px 8px';
+            addFalseBtn.style.backgroundColor = '#5a2d2d';
+            addFalseBtn.style.color = 'white';
+            addFalseBtn.textContent = '+ False';
+            const falseInput = document.createElement('input');
+            falseInput.type = 'file';
+            falseInput.accept = 'image/*';
+            falseInput.style.display = 'none';
+            addFalseBtn.onclick = (e) => { e.stopPropagation(); falseInput.click(); };
+            falseInput.onchange = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                resizeImageBase64(file, (dataUrl) => {
+                    if (!item.false_examples) item.false_examples = [];
+                    item.false_examples.push(dataUrl);
+                    saveState();
+                    renderPoseList();
+                });
+            };
+            btnGroup.appendChild(addFalseBtn);
+            btnGroup.appendChild(falseInput);
+
+            exampleHeader.appendChild(btnGroup);
+            row4.appendChild(exampleHeader);
+
+            const thumbsContainer = document.createElement('div');
+            thumbsContainer.style.display = 'flex';
+            thumbsContainer.style.flexWrap = 'wrap';
+            thumbsContainer.style.gap = '5px';
+
+            const renderThumb = (b64, type, arr, idx) => {
+                const wrap = document.createElement('div');
+                wrap.style.position = 'relative';
+
+                const img = document.createElement('img');
+                img.src = b64;
+                img.style.width = '40px';
+                img.style.height = '40px';
+                img.style.objectFit = 'cover';
+                img.style.borderRadius = '3px';
+                img.style.border = type === 'true' ? '2px solid #5cb85c' : '2px solid #d9534f';
+
+                const del = document.createElement('div');
+                del.textContent = '×';
+                del.style.position = 'absolute';
+                del.style.top = '-5px';
+                del.style.right = '-5px';
+                del.style.background = 'black';
+                del.style.color = 'white';
+                del.style.borderRadius = '50%';
+                del.style.width = '14px';
+                del.style.height = '14px';
+                del.style.fontSize = '10px';
+                del.style.display = 'flex';
+                del.style.alignItems = 'center';
+                del.style.justifyContent = 'center';
+                del.style.cursor = 'pointer';
+                del.onclick = (e) => {
+                    e.stopPropagation();
+                    arr.splice(idx, 1);
+                    saveState();
+                    renderPoseList();
+                };
+
+                wrap.appendChild(img);
+                wrap.appendChild(del);
+                thumbsContainer.appendChild(wrap);
+            };
+
+            if (item.true_examples) {
+                item.true_examples.forEach((ex, i) => renderThumb(ex, 'true', item.true_examples, i));
+            }
+            if (item.false_examples) {
+                item.false_examples.forEach((ex, i) => renderThumb(ex, 'false', item.false_examples, i));
+            }
+
+            if ((item.true_examples && item.true_examples.length > 0) || (item.false_examples && item.false_examples.length > 0)) {
+                row4.appendChild(thumbsContainer);
+            }
+
+            contentCol.appendChild(row4);
         } else if (item.type === 'gripper') {
             // Only for Close (<= 50) show controls
             if (item.value <= 50) {
@@ -1023,7 +1307,63 @@ async function executeItem(item) {
         } else {
             console.warn("Sequencer: Pose item missing joints data", item);
         }
+    } else if (item.type === 'vision_check') {
+        await executeVisionCheck(item);
     }
+}
+
+async function executeVisionCheck(item) {
+    const statusEl = document.getElementById('status');
+    const maxRetries = item.max_retries || 10;
+    const retryDelay = item.retry_delay || 2000;
+    const startTime = Date.now();
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        if (!isPlaying) {
+            console.log("Sequencer: Vision check aborted (isPlaying=false)");
+            return;
+        }
+
+        const elapsed = Math.floor((Date.now() - startTime) / 1000);
+        statusEl.textContent = `👁 Vision: "${item.prompt}" — attempt ${attempt}/${maxRetries} — ${elapsed}s elapsed`;
+        statusEl.className = '';
+
+        try {
+            const res = await fetch('/api/vision_check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ prompt: item.prompt })
+            });
+            const data = await res.json();
+
+            if (data.success && data.result === true) {
+                const totalTime = Math.floor((Date.now() - startTime) / 1000);
+                statusEl.textContent = `✅ Vision check passed: "${item.prompt}" (attempt ${attempt}, ${totalTime}s)`;
+                statusEl.className = 'success';
+                console.log(`Sequencer: Vision check PASSED on attempt ${attempt}`);
+                return;
+            }
+
+            console.log(`Sequencer: Vision check attempt ${attempt} returned false (raw: ${data.raw_response})`);
+        } catch (e) {
+            console.error(`Sequencer: Vision check attempt ${attempt} error:`, e);
+        }
+
+        // Wait before retry (unless last attempt)
+        if (attempt < maxRetries) {
+            const waitStart = Date.now();
+            while (Date.now() - waitStart < retryDelay) {
+                if (!isPlaying) return;
+                await new Promise(r => setTimeout(r, 50));
+            }
+        }
+    }
+
+    // Exhausted retries
+    const totalTime = Math.floor((Date.now() - startTime) / 1000);
+    statusEl.textContent = `⚠ Vision check timed out after ${maxRetries} attempts (${totalTime}s): "${item.prompt}"`;
+    statusEl.className = 'error';
+    console.warn(`Sequencer: Vision check FAILED after ${maxRetries} attempts`);
 }
 
 async function playSequence(restart = false) {

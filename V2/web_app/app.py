@@ -35,21 +35,34 @@ def init_camera():
     """Find the Brio webcam by checking /sys device names."""
     global camera
     import glob
+    
+    # Clean up existing before re-init
+    if camera is not None:
+        try:
+            camera.release()
+        except Exception:
+            pass
+        camera = None
+        
     # Build a map of video device index -> name
     for devpath in sorted(glob.glob('/sys/class/video4linux/video*/name')):
-        idx = int(devpath.split('video')[2].split('/')[0])
-        with open(devpath) as f:
-            name = f.read().strip()
-        if 'brio' in name.lower():
-            cap = cv2.VideoCapture(idx)
-            if cap.isOpened():
-                ret, _ = cap.read()
-                if ret:
-                    camera = cap
-                    print(f"Camera initialized: {name} on /dev/video{idx}")
-                    return
-                cap.release()
+        try:
+            idx = int(devpath.split('video')[2].split('/')[0])
+            with open(devpath) as f:
+                name = f.read().strip()
+            if 'brio' in name.lower():
+                cap = cv2.VideoCapture(idx)
+                if cap.isOpened():
+                    ret, _ = cap.read()
+                    if ret:
+                        camera = cap
+                        print(f"Camera initialized: {name} on /dev/video{idx}")
+                        return True
+                    cap.release()
+        except:
+            continue
     print("WARNING: Brio camera not found. Video feed will be unavailable.")
+    return False
 
 
 
@@ -309,6 +322,123 @@ def recording_status():
         'filename': recording_filename
     })
 
+
+
+# --- Gemini Vision Check ---
+import base64
+import time as _time
+from google import genai
+
+gemini_client = genai.Client(api_key=config.GEMINI_API_KEY)
+
+@app.route('/api/vision_check', methods=['POST'])
+def vision_check():
+    """Capture a frame, send to Gemini with a prompt, return true/false."""
+    t_start = _time.time()
+    
+    # Auto-recover camera if it disconnected
+    if camera is None:
+        print("[VISION CHECK] Camera is None, attempting to re-initialize...")
+        init_camera()
+        
+    if camera is None:
+        return jsonify({'success': False, 'message': 'No camera available (Attempted re-init but failed)'}), 503
+
+    data = request.json or {}
+    prompt = data.get('prompt', '')
+    true_examples = data.get('true_examples', [])
+    false_examples = data.get('false_examples', [])
+    
+    if not prompt:
+        return jsonify({'success': False, 'message': 'No prompt provided'}), 400
+
+    # Capture frame
+    with camera_lock:
+        ret, frame = camera.read()
+        
+    # Second-chance recovery if frame read failed (e.g. camera unplugged mid-session)
+    if not ret:
+        print("[VISION CHECK] Failed to capture frame, attempting to re-initialize camera...")
+        if init_camera():
+            with camera_lock:
+                ret, frame = camera.read()
+                
+    if not ret:
+        return jsonify({'success': False, 'message': 'Failed to capture frame (Camera might be disconnected)'}), 500
+
+    # Downscale to 1024px wide to preserve fine details (like tiny gaps)
+    h, w = frame.shape[:2]
+    target_w = 1024
+    if w > target_w:
+        scale = target_w / w
+        frame = cv2.resize(frame, (target_w, int(h * scale)), interpolation=cv2.INTER_AREA)
+
+    # Encode with higher quality to prevent artifacting on thin objects like pasta
+    _, jpeg_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    b64_image = base64.b64encode(jpeg_buf.tobytes()).decode('utf-8')
+    t_encode = _time.time()
+
+    # Build Gemini request
+    contents = []
+    
+    def decode_b64(data_url):
+        # Strips prefix e.g. "data:image/jpeg;base64,"
+        return data_url.split(',')[-1] if ',' in data_url else data_url
+
+    # Add examples (Few-Shot)
+    for b64_ex in true_examples:
+        contents.append("Here is an example of what is TRUE:")
+        contents.append({"inline_data": {"mime_type": "image/jpeg", "data": decode_b64(b64_ex)}})
+        
+    for b64_ex in false_examples:
+        contents.append("Here is an example of what is FALSE:")
+        contents.append({"inline_data": {"mime_type": "image/jpeg", "data": decode_b64(b64_ex)}})
+
+    # Add Live target - Allow a quick 1-sentence deduction before answering
+    if true_examples or false_examples:
+        contents.append(f"Instruction: {prompt}\nBased on the examples above, evaluate the live image. Give a 1-sentence reasoning of what you observe, then conclude strictly with either 'FINAL: TRUE' or 'FINAL: FALSE'.")
+    else:
+        contents.append(f"Instruction: {prompt}\nGive a 1-sentence reasoning of what you observe, then conclude strictly with either 'FINAL: TRUE' or 'FINAL: FALSE'.")
+        
+    contents.append({
+        "inline_data": {
+            "mime_type": "image/jpeg",
+            "data": b64_image
+        }
+    })
+
+    max_api_retries = 3
+    for attempt in range(max_api_retries):
+        try:
+            response = gemini_client.models.generate_content(
+                model=config.GEMINI_MODEL,
+                contents=contents,
+                config={
+                    "thinking_config": {"thinking_budget": 0},
+                    "max_output_tokens": 50, # Enough for 1 sentence + conclusion
+                }
+            )
+            t_api = _time.time()
+            raw = response.text.strip()
+            raw_lower = raw.lower()
+            result = 'final: true' in raw_lower
+
+            print(f"[VISION CHECK] OK in {t_api - t_start:.2f}s (encode: {t_encode - t_start:.3f}s, API: {t_api - t_encode:.2f}s) → {raw}")
+
+            return jsonify({
+                'success': True,
+                'result': result,
+                'raw_response': raw,
+                'image': f'data:image/jpeg;base64,{b64_image}'
+            })
+        except Exception as e:
+            if attempt < max_api_retries - 1:
+                backoff = 1.0 * (attempt + 1)
+                print(f"[VISION CHECK] API overload/failure on attempt {attempt+1} ({e}). Retrying in {backoff}s...")
+                _time.sleep(backoff)
+            else:
+                print(f"[VISION CHECK] FAILED fully after {max_api_retries} attempts: {type(e).__name__}: {e}")
+                return jsonify({'success': False, 'message': f'Gemini API error after {max_api_retries} retries: {str(e)}'}), 500
 
 
 if __name__ == '__main__':

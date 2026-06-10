@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 *.log
 recordings/
+V2/web_app/secret_config.py

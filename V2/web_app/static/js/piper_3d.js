@@ -116,7 +116,7 @@ window.Piper3D = (function () {
         // Gripper
         const grp = new THREE.Group();
         grp.position.z = 0.091;
-        grp.rotation.z = Math.PI / 2;
+        grp.rotation.z = Math.PI / 2 - (22 * Math.PI / 180);
         jg[5].add(grp);
 
         const grpBase = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.03, 0.08), matGripper);

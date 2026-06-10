@@ -1,5 +1,8 @@
 // Global state
+console.log("MAIN.JS LOADED v6");
 let latestPose = null;
+let latestJoints = null;
+let latestGripper = 0;
 let poseList = []; // Nested structure: { type: 'pose'|'gripper'|'folder', children: [], ... }
 let isPlaying = false;
 let dragSrcPath = null; // Track path of dragged item: [index, subindex, ...]
@@ -104,6 +107,8 @@ async function pollState() {
             const g = result.gripper || 0;
 
             latestPose = p;
+            latestJoints = [j.j1, j.j2, j.j3, j.j4, j.j5, j.j6];
+            latestGripper = g;
 
             // UI Update
             const setVal = (id, val) => {
@@ -780,11 +785,21 @@ function renderRecursive(items, container, pathPrefix) {
         const btnPlay = document.createElement('button');
         btnPlay.className = 'btn-sm secondary';
         btnPlay.textContent = '▶';
-        btnPlay.onclick = (e) => {
+        btnPlay.onclick = async (e) => {
             e.stopPropagation();
-            if (item.type === 'gripper') moveGripper(item.value, item.effort || 1000);
-            else if (item.type === 'pose') moveToPose(item);
-            else if (item.type === 'folder') playRecursive([item]);
+            if (item.type === 'gripper' || item.type === 'pose') {
+                if (isExecuting) return;
+                isPlaying = true;
+                isExecuting = true;
+                try {
+                    await executeItem(item);
+                } finally {
+                    isPlaying = false;
+                    isExecuting = false;
+                }
+            } else if (item.type === 'folder') {
+                playRecursive([item]);
+            }
         };
         btnGroup.appendChild(btnPlay);
 
@@ -875,8 +890,40 @@ function renderRecursive(items, container, pathPrefix) {
 
         // Assemble columns
         contentCol.appendChild(row1);
-        if (item.type === 'pose' || item.type === 'gripper') {
+        if (item.type === 'pose') {
             contentCol.appendChild(row2);
+        } else if (item.type === 'gripper') {
+            // Only for Close (<= 50) show controls
+            if (item.value <= 50) {
+                addLbl('Pos:', row2);
+                const inputPos = document.createElement('input');
+                inputPos.type = 'number';
+                inputPos.className = 'pose-name';
+                inputPos.value = item.value;
+                inputPos.style.width = '40px';
+                inputPos.style.fontSize = '0.9em';
+                inputPos.onchange = (e) => {
+                    saveState();
+                    item.value = parseInt(e.target.value);
+                };
+                row2.appendChild(inputPos);
+
+                addLbl('Force:', row2);
+                const inputForce = document.createElement('input');
+                inputForce.type = 'number';
+                inputForce.className = 'pose-name';
+                inputForce.value = item.effort || 1000;
+                inputForce.style.width = '50px';
+                inputForce.style.fontSize = '0.9em';
+                inputForce.step = '100';
+                inputForce.onchange = (e) => {
+                    saveState();
+                    item.effort = parseInt(e.target.value);
+                };
+                row2.appendChild(inputForce);
+
+                contentCol.appendChild(row2);
+            }
         }
 
         li.appendChild(contentCol);
@@ -898,8 +945,93 @@ let currentIndex = 0;
 let isPaused = false;
 let isExecuting = false;
 
+// --- Wait Functions ---
+
+function waitForJointTarget(targetJoints, tolerance = 1.0, timeout = 10000) {
+    return new Promise((resolve, reject) => {
+        const start = Date.now();
+        console.log("Sequencer: Waiting for joints...", targetJoints);
+        const check = () => {
+            if (!isPlaying) {
+                console.log("Sequencer: Stopped waiting for joints (isPlaying=false)");
+                resolve();
+                return;
+            }
+            if (Date.now() - start > timeout) {
+                console.warn("Sequencer: Wait for joints timed out");
+                resolve(); // Proceed anyway
+                return;
+            }
+            if (latestJoints) {
+                let diff = 0;
+                for (let i = 0; i < 6; i++) {
+                    diff += Math.pow(latestJoints[i] - targetJoints[i], 2);
+                }
+                const rms = Math.sqrt(diff / 6);
+                if (rms < tolerance) {
+                    console.log(`Sequencer: Joint target reached (RMS: ${rms.toFixed(3)})`);
+                    resolve();
+                    return;
+                }
+            } else {
+                console.warn("Sequencer: latestJoints is missing");
+            }
+            setTimeout(check, 100);
+        };
+        check();
+    });
+}
+
+function waitForGripperTarget(targetVal, tolerance = 5.0, timeout = 5000) {
+    return new Promise((resolve) => {
+        const start = Date.now();
+        console.log(`Sequencer: Waiting for gripper: ${targetVal} (Current: ${latestGripper})`);
+        const check = () => {
+            if (!isPlaying) {
+                console.log("Sequencer: Stopped waiting for gripper (isPlaying=false)");
+                resolve();
+                return;
+            }
+            if (Date.now() - start > timeout) {
+                console.warn("Sequencer: Wait for gripper timed out");
+                resolve();
+                return;
+            }
+            const diff = Math.abs(latestGripper - targetVal);
+            if (diff < tolerance) {
+                console.log(`Sequencer: Gripper target reached (Diff: ${diff.toFixed(1)})`);
+                resolve();
+                return;
+            }
+            setTimeout(check, 100);
+        };
+        check();
+    });
+}
+
+async function executeItem(item) {
+    console.log("Sequencer: executeItem called for", item.type, item.name);
+    if (item.type === 'gripper') {
+        console.log(`Sequencer: Executing gripper action: ${item.value}`);
+        await moveGripper(item.value, item.effort || 1000);
+        await waitForGripperTarget(item.value);
+    } else if (item.type === 'pose') {
+        console.log(`Sequencer: Executing pose action: ${item.name || 'Unnamed Pose'}`);
+        await moveToPose(item);
+        if (item.joints && item.joints.length === 6) {
+            await waitForJointTarget(item.joints);
+        } else {
+            console.warn("Sequencer: Pose item missing joints data", item);
+        }
+    }
+}
+
 async function playSequence(restart = false) {
-    if (isExecuting && !restart) return; // Prevent double execution
+    console.log("Sequencer: playSequence called, restart:", restart);
+    if (isExecuting && !restart) {
+        console.warn("Sequencer: Already executing, ignoring play call");
+        return;
+    }
 
     // Update Button State helper
     const updateButtons = () => {
@@ -950,13 +1082,11 @@ async function playSequence(restart = false) {
             currentIndex = i; // Track progress
             const item = flatList[i];
 
-            if (item.type === 'gripper') {
-                await moveGripper(item.value, item.effort || 1000);
-            } else if (item.type === 'pose') {
-                await moveToPose(item);
-            }
+            statusEl.textContent = `Running: ${item.name || 'Step ' + (i + 1)}`;
 
-            // Wait
+            await executeItem(item);
+
+            // Additional Wait (optional delay after move completion)
             if (item.duration > 0) {
                 const startWait = Date.now();
                 while (Date.now() - startWait < item.duration) {
@@ -1038,15 +1168,26 @@ async function emergencyStop() {
 }
 
 async function playRecursive(list) {
-    // Mini-player for folders
-    const flatList = flattenSequence(list);
-    for (const item of flatList) {
-        if (!isPlaying && document.getElementById('status').textContent !== 'Ready') {
-            // If main stop wasn't triggered but we want to be safe
+    if (isExecuting) return;
+    isPlaying = true;
+    isExecuting = true;
+    try {
+        const flatList = flattenSequence(list);
+        for (const item of flatList) {
+            if (!isPlaying) break;
+            await executeItem(item);
+            if (item.duration > 0) {
+                const startWait = Date.now();
+                while (Date.now() - startWait < item.duration) {
+                    if (!isPlaying) break;
+                    await new Promise(r => setTimeout(r, 50));
+                }
+            }
         }
-        if (item.type === 'gripper') await moveGripper(item.value, item.effort || 1000);
-        else if (item.type === 'pose') await moveToPose(item);
-        await new Promise(r => setTimeout(r, item.duration || 1000));
+    } finally {
+        isPlaying = false;
+        isExecuting = false;
+        document.getElementById('status').textContent = 'Ready';
     }
 }
 

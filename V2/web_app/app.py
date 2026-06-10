@@ -3,11 +3,14 @@
 import sys
 import os
 import atexit
+from datetime import datetime
 
 # Add local libs directory to sys.path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'libs'))
 
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, render_template, request, jsonify, Response
+import cv2
+import threading
 from robot_controller import RobotController
 import config
 
@@ -16,9 +19,46 @@ app = Flask(__name__)
 # Initialize Controller
 robot_ctrl = RobotController()
 
+# Initialize Camera
+# Only init in the reloader's child process (or when not using debug reloader)
+camera = None
+camera_lock = threading.Lock()
+video_writer = None
+is_recording = False
+recording_filename = None
+
+# Ensure recordings directory exists
+RECORDINGS_DIR = os.path.join(os.path.dirname(__file__), 'recordings')
+os.makedirs(RECORDINGS_DIR, exist_ok=True)
+
+def init_camera():
+    """Find the Brio webcam by checking /sys device names."""
+    global camera
+    import glob
+    # Build a map of video device index -> name
+    for devpath in sorted(glob.glob('/sys/class/video4linux/video*/name')):
+        idx = int(devpath.split('video')[2].split('/')[0])
+        with open(devpath) as f:
+            name = f.read().strip()
+        if 'brio' in name.lower():
+            cap = cv2.VideoCapture(idx)
+            if cap.isOpened():
+                ret, _ = cap.read()
+                if ret:
+                    camera = cap
+                    print(f"Camera initialized: {name} on /dev/video{idx}")
+                    return
+                cap.release()
+    print("WARNING: Brio camera not found. Video feed will be unavailable.")
+
+
+
 def cleanup():
     print("Shutting down...")
     robot_ctrl.stop_heartbeat()
+    if camera is not None:
+        camera.release()
+        print("Camera released.")
 
 atexit.register(cleanup)
 
@@ -193,9 +233,91 @@ def move_gripper():
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
 
+def generate_frames():
+    """Generator that yields MJPEG frames from the camera."""
+    global video_writer
+    while True:
+        if camera is None:
+            break
+        with camera_lock:
+            success, frame = camera.read()
+        if not success:
+            break
+        frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        # Write frame to video file if recording
+        if is_recording and video_writer is not None:
+            video_writer.write(frame)
+        ret, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ret:
+            continue
+        yield (b'--frame\r\n'
+               b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+
+@app.route('/api/video_feed')
+def video_feed():
+    if camera is None:
+        return jsonify({'success': False, 'message': 'No camera available'}), 503
+    return Response(generate_frames(),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/api/start_recording', methods=['POST'])
+def start_recording():
+    global video_writer, is_recording, recording_filename
+    if camera is None:
+        return jsonify({'success': False, 'message': 'No camera available'}), 503
+    if is_recording:
+        return jsonify({'success': False, 'message': 'Already recording'})
+    
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    recording_filename = f'recording_{timestamp}.mp4'
+    filepath = os.path.join(RECORDINGS_DIR, recording_filename)
+    
+    # Get frame dimensions (after rotation)
+    with camera_lock:
+        ret, frame = camera.read()
+    if not ret:
+        return jsonify({'success': False, 'message': 'Cannot read from camera'}), 500
+    frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    h, w = frame.shape[:2]
+    
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    video_writer = cv2.VideoWriter(filepath, fourcc, 20.0, (w, h))
+    is_recording = True
+    
+    return jsonify({'success': True, 'message': f'Recording started: {recording_filename}', 'filename': recording_filename})
+
+@app.route('/api/stop_recording', methods=['POST'])
+def stop_recording():
+    global video_writer, is_recording, recording_filename
+    if not is_recording:
+        return jsonify({'success': False, 'message': 'Not currently recording'})
+    
+    is_recording = False
+    if video_writer is not None:
+        video_writer.release()
+        video_writer = None
+    
+    saved_file = recording_filename
+    recording_filename = None
+    return jsonify({'success': True, 'message': f'Recording saved: {saved_file}', 'filename': saved_file})
+
+@app.route('/api/recording_status', methods=['GET'])
+def recording_status():
+    return jsonify({
+        'success': True,
+        'is_recording': is_recording,
+        'filename': recording_filename
+    })
+
+
+
 if __name__ == '__main__':
     # Auto-connect if possible
     if robot_ctrl.connect():
         robot_ctrl.start_heartbeat()
     
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    # Initialize camera before starting the server
+    init_camera()
+    
+    # use_reloader=False prevents dual-process camera conflicts
+    app.run(host='0.0.0.0', port=5000, debug=True, use_reloader=False)

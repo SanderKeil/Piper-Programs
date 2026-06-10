@@ -1,3 +1,5 @@
+/* ... existing styles ... */
+
 :root {
     --bg-color: #121212;
     --surface-color: #1e1e1e;
@@ -197,11 +199,18 @@ button:hover {
     max-width: 600px;
 }
 
-#pose-list {
+/* Sequencer Styles */
+#pose-list,
+.folder-children {
     list-style: none;
     padding: 0;
     margin: 0;
-    grid-column: span 2;
+}
+
+.folder-children {
+    padding-left: 20px;
+    border-left: 1px solid #444;
+    margin-left: 10px;
 }
 
 .pose-item {
@@ -214,11 +223,43 @@ button:hover {
     gap: 10px;
     border: 1px solid #444;
     cursor: grab;
+    flex-wrap: wrap;
+    /* Allow wrapping for standard items if needed */
+}
+
+/* Specific Folder Styling */
+.pose-item.folder-header {
+    background: #383838;
+    border-color: #555;
+    margin-bottom: 0;
+    /* Children attach below */
+    border-radius: 6px 6px 0 0;
+}
+
+/* When folder is collapsed, round the bottom corners */
+.pose-item.folder-header.collapsed {
+    border-radius: 6px;
+    margin-bottom: 8px;
+}
+
+.pose-item.folder-header+.folder-children {
+    margin-bottom: 8px;
+    /* Spacing after the whole folder block */
 }
 
 .pose-item.dragging {
     opacity: 0.5;
     border-color: var(--primary-color);
+}
+
+.folder-toggle {
+    cursor: pointer;
+    user-select: none;
+    width: 15px;
+    /* Fixed width for alignment */
+    text-align: center;
+    color: var(--secondary-color);
+    font-weight: bold;
 }
 
 .pose-name {
@@ -228,6 +269,7 @@ button:hover {
     color: white;
     font-size: 1em;
     cursor: text;
+    min-width: 100px;
 }
 
 .pose-conf {
@@ -239,4 +281,139 @@ button:hover {
 .btn-sm {
     padding: 5px 10px;
     font-size: 0.8em;
+}
+
+.error-btn {
+    background-color: var(--error-color);
+    color: white;
+}
+
+.toolbar {
+    display: flex;
+    gap: 5px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+}
+
+.toolbar button {
+    font-size: 0.8em;
+    padding: 5px 10px;
+}
+
+.drag-over-top {
+    border-top: 2px solid var(--primary-color) !important;
+}
+
+.drag-over-bottom {
+    border-bottom: 2px solid var(--primary-color) !important;
+}
+
+.drag-over-folder {
+    background-color: rgba(187, 134, 252, 0.2) !important;
+    /* Primary color tint */
+    border: 1px dashed var(--primary-color) !important;
+}
+
+/* Camera Feed Styles */
+.camera-feed-panel {
+    background-color: var(--surface-color);
+    border-radius: 12px;
+    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+    overflow: hidden;
+    width: 100%;
+    max-width: 600px;
+}
+
+.camera-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px 16px;
+    border-bottom: 1px solid #333;
+}
+
+.camera-header h3 {
+    margin: 0;
+    color: var(--primary-color);
+    font-size: 1em;
+}
+
+#camera-feed-container {
+    background-color: #000;
+    line-height: 0;
+}
+
+#camera-feed {
+    width: 100%;
+    height: auto;
+    display: block;
+}
+
+.camera-status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background-color: #555;
+    display: inline-block;
+}
+
+.camera-status-dot.live {
+    background-color: #4caf50;
+    box-shadow: 0 0 6px #4caf50, 0 0 12px rgba(76, 175, 80, 0.4);
+    animation: pulse-dot 2s ease-in-out infinite;
+}
+
+@keyframes pulse-dot {
+
+    0%,
+    100% {
+        box-shadow: 0 0 6px #4caf50, 0 0 12px rgba(76, 175, 80, 0.4);
+    }
+
+    50% {
+        box-shadow: 0 0 10px #4caf50, 0 0 20px rgba(76, 175, 80, 0.6);
+    }
+}
+
+/* Recording Controls */
+.rec-btn {
+    background-color: #e53935;
+    color: white;
+    border: none;
+    font-weight: bold;
+}
+
+.rec-btn:hover {
+    background-color: #c62828;
+}
+
+.rec-stop-btn {
+    background-color: #555;
+    color: white;
+    border: none;
+    font-weight: bold;
+}
+
+.rec-stop-btn:hover {
+    background-color: #777;
+}
+
+.recording-timer {
+    color: #e53935;
+    font-family: monospace;
+    font-size: 0.85em;
+    font-weight: bold;
+    animation: pulse-rec 1s ease-in-out infinite;
+}
+
+@keyframes pulse-rec {
+
+    0%,
+    100% {
+        opacity: 1;
+    }
+
+    50% {
+        opacity: 0.5;
+    }
 }

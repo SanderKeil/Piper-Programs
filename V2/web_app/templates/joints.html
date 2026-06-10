@@ -155,6 +155,24 @@
     <div class="right-column">
         <div id="canvas-container"></div>
 
+        <!-- Camera Feed -->
+        <div class="camera-feed-panel">
+            <div class="camera-header">
+                <h3>📷 Camera Feed</h3>
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <span id="recording-timer" class="recording-timer" style="display: none;">⏺ 00:00</span>
+                    <button id="rec-start-btn" class="rec-btn btn-sm" onclick="startRecording()">⏺ Record</button>
+                    <button id="rec-stop-btn" class="rec-stop-btn btn-sm" onclick="stopRecording()"
+                        style="display: none;">⏹ Stop</button>
+                    <span id="camera-status" class="camera-status-dot live"></span>
+                    <button id="camera-toggle-btn" class="secondary btn-sm" onclick="toggleCameraFeed()">Hide</button>
+                </div>
+            </div>
+            <div id="camera-feed-container">
+                <img id="camera-feed" src="/api/video_feed" alt="Camera Feed" />
+            </div>
+        </div>
+
         <div class="container" style="width: 100%; margin: 0; padding: 20px;">
             <h2>Current State (Live)</h2>
             <div class="control-group" style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px;">
@@ -186,9 +204,85 @@
         </div>
     </div>
 
+    <!-- Camera Toggle & Recording Script -->
+    <script>
+        let recordingInterval = null;
+        let recordingStartTime = null;
+
+        function toggleCameraFeed() {
+            const container = document.getElementById('camera-feed-container');
+            const btn = document.getElementById('camera-toggle-btn');
+            const img = document.getElementById('camera-feed');
+            const dot = document.getElementById('camera-status');
+            if (container.style.display === 'none') {
+                container.style.display = 'block';
+                img.src = '/api/video_feed';
+                btn.textContent = 'Hide';
+                dot.classList.add('live');
+            } else {
+                container.style.display = 'none';
+                img.src = '';
+                btn.textContent = 'Show';
+                dot.classList.remove('live');
+            }
+        }
+
+        async function startRecording() {
+            try {
+                const res = await fetch('/api/start_recording', { method: 'POST' });
+                const data = await res.json();
+                if (data.success) {
+                    document.getElementById('rec-start-btn').style.display = 'none';
+                    document.getElementById('rec-stop-btn').style.display = '';
+                    const timer = document.getElementById('recording-timer');
+                    timer.style.display = '';
+                    recordingStartTime = Date.now();
+                    recordingInterval = setInterval(updateRecordingTimer, 1000);
+                    document.getElementById('status').className = 'success';
+                    document.getElementById('status').textContent = data.message;
+                } else {
+                    document.getElementById('status').className = 'error';
+                    document.getElementById('status').textContent = data.message;
+                }
+            } catch (e) {
+                document.getElementById('status').className = 'error';
+                document.getElementById('status').textContent = 'Failed to start recording';
+            }
+        }
+
+        async function stopRecording() {
+            try {
+                const res = await fetch('/api/stop_recording', { method: 'POST' });
+                const data = await res.json();
+                document.getElementById('rec-start-btn').style.display = '';
+                document.getElementById('rec-stop-btn').style.display = 'none';
+                document.getElementById('recording-timer').style.display = 'none';
+                clearInterval(recordingInterval);
+                recordingInterval = null;
+                if (data.success) {
+                    document.getElementById('status').className = 'success';
+                    document.getElementById('status').textContent = data.message;
+                } else {
+                    document.getElementById('status').className = 'error';
+                    document.getElementById('status').textContent = data.message;
+                }
+            } catch (e) {
+                document.getElementById('status').className = 'error';
+                document.getElementById('status').textContent = 'Failed to stop recording';
+            }
+        }
+
+        function updateRecordingTimer() {
+            const elapsed = Math.floor((Date.now() - recordingStartTime) / 1000);
+            const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
+            const secs = String(elapsed % 60).padStart(2, '0');
+            document.getElementById('recording-timer').textContent = `⏺ ${mins}:${secs}`;
+        }
+    </script>
+
     <!-- Application Logic -->
     <script src="{{ url_for('static', filename='js/piper_3d.js') }}"></script>
-    <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/main.js') }}?v=3"></script>
 </body>
 
 </html>

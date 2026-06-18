@@ -11,6 +11,135 @@ let selectionSet = new Set(); // Set of JSON path strings
 let undoStack = [];
 let redoStack = [];
 
+// --- Interactive Graphical Overlay Layer ---
+window.VisionOverlay = {
+    svg: null,
+    activeItem: null,
+    dragging: null,
+
+    init() {
+        this.svg = document.getElementById('vision-overlay');
+        if (!this.svg) return;
+
+        this.svg.addEventListener('mousedown', (e) => {
+            if (!this.activeItem) return;
+            const target = e.target;
+            if (target.classList.contains('drag-handle')) {
+                this.dragging = {
+                    type: target.getAttribute('data-type'),
+                    point: target.getAttribute('data-point')
+                };
+            }
+        });
+
+        document.addEventListener('mousemove', (e) => {
+            if (!this.dragging || !this.activeItem) return;
+            const rect = this.svg.getBoundingClientRect();
+            let px = (e.clientX - rect.left) / rect.width;
+            let py = (e.clientY - rect.top) / rect.height;
+            px = Math.max(0, Math.min(1, px));
+            py = Math.max(0, Math.min(1, py));
+
+            if (this.dragging.type === 'bbox' && this.activeItem.bbox) {
+                const box = this.activeItem.bbox;
+                if (this.dragging.point === 'tl') {
+                    const br_x = box.x + box.w;
+                    const br_y = box.y + box.h;
+                    box.x = Math.min(px, br_x - 0.02);
+                    box.y = Math.min(py, br_y - 0.02);
+                    box.w = br_x - box.x;
+                    box.h = br_y - box.y;
+                } else if (this.dragging.point === 'br') {
+                    box.w = Math.max(px - box.x, 0.02);
+                    box.h = Math.max(py - box.y, 0.02);
+                }
+            } else if (this.dragging.type === 'threshold' && this.activeItem.threshold) {
+                const ln = this.activeItem.threshold;
+                if (this.dragging.point === 'p1') {
+                    ln.x1 = px; ln.y1 = py;
+                } else if (this.dragging.point === 'p2') {
+                    ln.x2 = px; ln.y2 = py;
+                }
+            }
+            this.render();
+        });
+
+        document.addEventListener('mouseup', () => {
+            if (this.dragging) {
+                this.dragging = null;
+                saveState();
+            }
+        });
+    },
+
+    attach(item) {
+        this.activeItem = item;
+        this.render();
+    },
+
+    render() {
+        if (!this.svg) return;
+        this.svg.innerHTML = '';
+        if (!this.activeItem || this.activeItem.type !== 'vision_check') return;
+
+        const item = this.activeItem;
+        const rect = this.svg.getBoundingClientRect();
+        if (rect.width === 0) return;
+
+        const createEl = (tag, attrs) => {
+            const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+            for (let [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+            return el;
+        };
+
+        if (item.use_bbox && item.bbox) {
+            const box = item.bbox;
+            const x = box.x * rect.width, y = box.y * rect.height;
+            const w = box.w * rect.width, h = box.h * rect.height;
+
+            this.svg.appendChild(createEl('rect', {
+                x, y, width: w, height: h,
+                stroke: 'red', 'stroke-width': '4', fill: 'none'
+            }));
+
+            this.svg.appendChild(createEl('circle', {
+                cx: x, cy: y, r: '12', fill: 'red', opacity: '0.8',
+                class: 'drag-handle', 'data-type': 'bbox', 'data-point': 'tl',
+                style: 'pointer-events: auto; cursor: nwse-resize;'
+            }));
+
+            this.svg.appendChild(createEl('circle', {
+                cx: x + w, cy: y + h, r: '12', fill: 'red', opacity: '0.8',
+                class: 'drag-handle', 'data-type': 'bbox', 'data-point': 'br',
+                style: 'pointer-events: auto; cursor: nwse-resize;'
+            }));
+        }
+
+        if (item.use_threshold && item.threshold) {
+            const ln = item.threshold;
+            const x1 = ln.x1 * rect.width, y1 = ln.y1 * rect.height;
+            const x2 = ln.x2 * rect.width, y2 = ln.y2 * rect.height;
+
+            this.svg.appendChild(createEl('line', {
+                x1, y1, x2, y2, stroke: '#00ff00', 'stroke-width': '4'
+            }));
+
+            this.svg.appendChild(createEl('circle', {
+                cx: x1, cy: y1, r: '12', fill: '#00ff00', opacity: '0.8',
+                class: 'drag-handle', 'data-type': 'threshold', 'data-point': 'p1',
+                style: 'pointer-events: auto; cursor: move;'
+            }));
+
+            this.svg.appendChild(createEl('circle', {
+                cx: x2, cy: y2, r: '12', fill: '#00ff00', opacity: '0.8',
+                class: 'drag-handle', 'data-type': 'threshold', 'data-point': 'p2',
+                style: 'pointer-events: auto; cursor: move;'
+            }));
+        }
+    }
+};
+window.addEventListener('load', () => window.VisionOverlay.init());
+
 // --- Thumbnail Queue ---
 let thumbnailQueue = [];
 let isProcessingThumbnails = false;
@@ -467,6 +596,14 @@ function addGripperAction(val) {
     addToCurrentContext(action);
 }
 
+function addCaptureReference() {
+    addToCurrentContext({
+        type: 'capture_reference',
+        name: '📸 Capture Reference',
+        duration: 500
+    });
+}
+
 function addVisionCheck() {
     const item = {
         type: 'vision_check',
@@ -496,7 +633,11 @@ async function testVisionCheck(item, resultEl) {
             body: JSON.stringify({
                 prompt: item.prompt,
                 true_examples: item.true_examples || [],
-                false_examples: item.false_examples || []
+                false_examples: item.false_examples || [],
+                reference_image: item.reference_image || null,
+                use_dynamic_reference: item.use_dynamic_reference || false,
+                bbox: item.use_bbox ? item.bbox : null,
+                threshold: item.use_threshold ? item.threshold : null
             })
         });
         const data = await res.json();
@@ -593,6 +734,25 @@ function selectItem(path, event = null) {
         selectionSet.add(pathStr);
     }
     updateSelectionStyles();
+
+    if (window.VisionOverlay) {
+        if (selectionSet.size === 1) {
+            const pathArr = JSON.parse(Array.from(selectionSet)[0]);
+            let curr = poseList;
+            let item = null;
+            for (let i = 0; i < pathArr.length; i++) {
+                item = curr[pathArr[i]];
+                if (item && item.children) curr = item.children;
+            }
+            if (item && item.type === 'vision_check') {
+                window.VisionOverlay.attach(item);
+            } else {
+                window.VisionOverlay.attach(null);
+            }
+        } else {
+            window.VisionOverlay.attach(null);
+        }
+    }
 }
 
 function updateSelectionStyles() {
@@ -1047,6 +1207,114 @@ function renderRecursive(items, container, pathPrefix) {
 
             contentCol.appendChild(row3);
 
+            // Row 3.5: Reference Image Option
+            const refRow = document.createElement('div');
+            refRow.style.display = 'flex';
+            refRow.style.alignItems = 'center';
+            refRow.style.gap = '10px';
+            refRow.style.padding = '5px 8px';
+            refRow.style.marginTop = '5px';
+            refRow.style.backgroundColor = 'rgba(255,255,255,0.05)';
+            refRow.style.borderRadius = '4px';
+
+            const chkDynamic = document.createElement('input');
+            chkDynamic.type = 'checkbox';
+            chkDynamic.checked = item.use_dynamic_reference || false;
+            chkDynamic.onchange = (e) => { saveState(); item.use_dynamic_reference = e.target.checked; };
+
+            const chkLbl = document.createElement('label');
+            chkLbl.style.display = 'flex';
+            chkLbl.style.alignItems = 'center';
+            chkLbl.style.gap = '5px';
+            chkLbl.style.fontSize = '0.85em';
+            chkLbl.style.color = '#ccc';
+            chkLbl.appendChild(chkDynamic);
+            chkLbl.appendChild(document.createTextNode('Use Dynamic Ref'));
+            refRow.appendChild(chkLbl);
+
+            const addRefBtn = document.createElement('button');
+            addRefBtn.className = 'btn-sm secondary';
+            addRefBtn.textContent = 'Upload Static Ref';
+            const refInput = document.createElement('input');
+            refInput.type = 'file';
+            refInput.accept = 'image/*';
+            refInput.style.display = 'none';
+            addRefBtn.onclick = (e) => { e.stopPropagation(); refInput.click(); };
+            refInput.onchange = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                resizeImageBase64(file, (dataUrl) => {
+                    item.reference_image = dataUrl;
+                    saveState();
+                    renderPoseList();
+                });
+            };
+            refRow.appendChild(addRefBtn);
+            refRow.appendChild(refInput);
+
+            if (item.reference_image) {
+                const refImg = document.createElement('img');
+                refImg.src = item.reference_image;
+                refImg.style.height = '24px';
+                refImg.style.borderRadius = '2px';
+                refRow.appendChild(refImg);
+
+                const delRefBtn = document.createElement('button');
+                delRefBtn.className = 'btn-sm error-btn';
+                delRefBtn.textContent = '✕';
+                delRefBtn.style.padding = '0 4px';
+                delRefBtn.onclick = (e) => { e.stopPropagation(); item.reference_image = null; saveState(); renderPoseList(); };
+                refRow.appendChild(delRefBtn);
+            }
+            contentCol.appendChild(refRow);
+
+            // Row 3.75: Visual Prompts
+            const visualRow = document.createElement('div');
+            visualRow.style.display = 'flex';
+            visualRow.style.flexWrap = 'wrap';
+            visualRow.style.gap = '8px';
+            visualRow.style.padding = '5px 8px';
+            visualRow.style.marginTop = '5px';
+            visualRow.style.backgroundColor = 'rgba(255,255,255,0.05)';
+            visualRow.style.borderRadius = '4px';
+
+            const updateVisuals = () => {
+                saveState();
+                if (window.VisionOverlay && window.VisionOverlay.activeItem === item) {
+                    window.VisionOverlay.render();
+                }
+            };
+
+            const chkBox = document.createElement('input');
+            chkBox.type = 'checkbox';
+            chkBox.checked = item.use_bbox || false;
+            chkBox.onchange = (e) => {
+                item.use_bbox = e.target.checked;
+                if (item.use_bbox && !item.bbox) item.bbox = { x: 0.2, y: 0.2, w: 0.6, h: 0.6 };
+                updateVisuals();
+                renderPoseList();
+            };
+            const chkBoxLbl = document.createElement('label');
+            chkBoxLbl.style.display = 'flex'; chkBoxLbl.style.gap = '4px'; chkBoxLbl.style.alignItems = 'center';
+            chkBoxLbl.appendChild(chkBox); chkBoxLbl.appendChild(document.createTextNode('Region Box'));
+            visualRow.appendChild(chkBoxLbl);
+
+            const chkLine = document.createElement('input');
+            chkLine.type = 'checkbox';
+            chkLine.checked = item.use_threshold || false;
+            chkLine.onchange = (e) => {
+                item.use_threshold = e.target.checked;
+                if (item.use_threshold && !item.threshold) item.threshold = { x1: 0, y1: 0.5, x2: 1, y2: 0.5 };
+                updateVisuals();
+                renderPoseList();
+            };
+            const chkLineLbl = document.createElement('label');
+            chkLineLbl.style.display = 'flex'; chkLineLbl.style.gap = '4px'; chkLineLbl.style.alignItems = 'center'; chkLineLbl.style.marginLeft = '10px';
+            chkLineLbl.appendChild(chkLine); chkLineLbl.appendChild(document.createTextNode('Target Line'));
+            visualRow.appendChild(chkLineLbl);
+
+            contentCol.appendChild(visualRow);
+
             // Row 4: Examples (Few-Shot)
             const row4 = document.createElement('div');
             row4.style.display = 'flex';
@@ -1309,6 +1577,16 @@ async function executeItem(item) {
         }
     } else if (item.type === 'vision_check') {
         await executeVisionCheck(item);
+    } else if (item.type === 'capture_reference') {
+        console.log(`Sequencer: Executing capture reference`);
+        try {
+            const res = await fetch('/api/capture_reference', { method: 'POST' });
+            const data = await res.json();
+            if (!data.success) console.error("Capture reference failed:", data.message);
+        } catch (e) {
+            console.error("Capture reference network error:", e);
+        }
+        await new Promise(r => setTimeout(r, item.duration || 500));
     }
 }
 
@@ -1329,10 +1607,19 @@ async function executeVisionCheck(item) {
         statusEl.className = '';
 
         try {
+            const payload = {
+                prompt: item.prompt,
+                true_examples: item.true_examples || [],
+                false_examples: item.false_examples || [],
+                reference_image: item.reference_image || null,
+                use_dynamic_reference: item.use_dynamic_reference || false,
+                bbox: item.use_bbox ? item.bbox : null,
+                threshold: item.use_threshold ? item.threshold : null
+            };
             const res = await fetch('/api/vision_check', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ prompt: item.prompt })
+                body: JSON.stringify(payload)
             });
             const data = await res.json();
 

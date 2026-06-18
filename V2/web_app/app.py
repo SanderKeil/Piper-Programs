@@ -8,7 +8,7 @@ from datetime import datetime
 # Add local libs directory to sys.path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'libs'))
 
-from flask import Flask, render_template, request, jsonify, Response
+from flask import Flask, render_template, request, jsonify, Response, send_from_directory
 import cv2
 import threading
 from robot_controller import RobotController
@@ -23,9 +23,30 @@ robot_ctrl = RobotController()
 # Only init in the reloader's child process (or when not using debug reloader)
 camera = None
 camera_lock = threading.Lock()
+record_lock = threading.Lock()
 video_writer = None
 is_recording = False
 recording_filename = None
+dynamic_reference_b64 = None
+
+def apply_visual_prompting(frame, bbox=None, threshold=None):
+    """Draw a bounding box and threshold on the frame using normalized (0-1) coords."""
+    h_max, w_max = frame.shape[:2]
+    if bbox is not None and getattr(bbox, 'get', None):
+        x = int(float(bbox.get("x", 0)) * w_max)
+        y = int(float(bbox.get("y", 0)) * h_max)
+        bw = int(float(bbox.get("w", 0)) * w_max)
+        bh = int(float(bbox.get("h", 0)) * h_max)
+        if bw > 0 and bh > 0:
+            cv2.rectangle(frame, (x, y), (x+bw, y+bh), (0, 0, 255), 4) # Neon Red
+    
+    if threshold is not None and getattr(threshold, 'get', None):
+        x1 = int(float(threshold.get("x1", 0)) * w_max)
+        y1 = int(float(threshold.get("y1", 0)) * h_max)
+        x2 = int(float(threshold.get("x2", 1.0)) * w_max)
+        y2 = int(float(threshold.get("y2", 0)) * h_max)
+        cv2.line(frame, (x1, y1), (x2, y2), (0, 255, 0), 4) # Neon Green
+    return frame
 
 # Ensure recordings directory exists
 RECORDINGS_DIR = os.path.join(os.path.dirname(__file__), 'recordings')
@@ -258,8 +279,10 @@ def generate_frames():
             break
         frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
         # Write frame to video file if recording
-        if is_recording and video_writer is not None:
-            video_writer.write(frame)
+        with record_lock:
+            if is_recording and video_writer is not None:
+                video_writer.write(frame)
+        
         ret, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ret:
             continue
@@ -282,7 +305,7 @@ def start_recording():
         return jsonify({'success': False, 'message': 'Already recording'})
     
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    recording_filename = f'recording_{timestamp}.mp4'
+    recording_filename = f'recording_{timestamp}.webm'
     filepath = os.path.join(RECORDINGS_DIR, recording_filename)
     
     # Get frame dimensions (after rotation)
@@ -293,9 +316,10 @@ def start_recording():
     frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
     h, w = frame.shape[:2]
     
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    video_writer = cv2.VideoWriter(filepath, fourcc, 20.0, (w, h))
-    is_recording = True
+    with record_lock:
+        fourcc = cv2.VideoWriter_fourcc(*'vp80')
+        video_writer = cv2.VideoWriter(filepath, fourcc, 20.0, (w, h))
+        is_recording = True
     
     return jsonify({'success': True, 'message': f'Recording started: {recording_filename}', 'filename': recording_filename})
 
@@ -305,10 +329,11 @@ def stop_recording():
     if not is_recording:
         return jsonify({'success': False, 'message': 'Not currently recording'})
     
-    is_recording = False
-    if video_writer is not None:
-        video_writer.release()
-        video_writer = None
+    with record_lock:
+        is_recording = False
+        if video_writer is not None:
+            video_writer.release()
+            video_writer = None
     
     saved_file = recording_filename
     recording_filename = None
@@ -321,6 +346,33 @@ def recording_status():
         'is_recording': is_recording,
         'filename': recording_filename
     })
+
+@app.route('/api/download_recording/<filename>', methods=['GET'])
+def download_recording(filename):
+    return send_from_directory(RECORDINGS_DIR, filename, as_attachment=True)
+
+@app.route('/api/capture_reference', methods=['POST'])
+def capture_reference():
+    global dynamic_reference_b64
+    if camera is None:
+        init_camera()
+    if camera is None:
+        return jsonify({'success': False, 'message': 'Camera unavailable'}), 503
+
+    with camera_lock:
+        ret, frame = camera.read()
+    if not ret:
+        return jsonify({'success': False, 'message': 'Failed to read frame'}), 500
+
+    h, w = frame.shape[:2]
+    target_w = 1920
+    if w > target_w:
+        scale = target_w / w
+        frame = cv2.resize(frame, (target_w, int(h * scale)), interpolation=cv2.INTER_AREA)
+
+    _, jpeg_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    dynamic_reference_b64 = base64.b64encode(jpeg_buf.tobytes()).decode('utf-8')
+    return jsonify({'success': True, 'message': 'Dynamic reference frame captured successfully'})
 
 
 
@@ -348,6 +400,13 @@ def vision_check():
     prompt = data.get('prompt', '')
     true_examples = data.get('true_examples', [])
     false_examples = data.get('false_examples', [])
+    reference_image = data.get('reference_image', None)
+    use_dynamic_reference = data.get('use_dynamic_reference', False)
+    bbox = data.get('bbox', None)
+    threshold = data.get('threshold', None)
+    
+    if use_dynamic_reference and dynamic_reference_b64:
+        reference_image = dynamic_reference_b64
     
     if not prompt:
         return jsonify({'success': False, 'message': 'No prompt provided'}), 400
@@ -366,15 +425,18 @@ def vision_check():
     if not ret:
         return jsonify({'success': False, 'message': 'Failed to capture frame (Camera might be disconnected)'}), 500
 
-    # Downscale to 1024px wide to preserve fine details (like tiny gaps)
+    frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    frame = apply_visual_prompting(frame, bbox, threshold)
+
+    # Downscale to 1080p wide to preserve fine details (like tiny gaps) without maxing out payloads
     h, w = frame.shape[:2]
-    target_w = 1024
+    target_w = 1920
     if w > target_w:
         scale = target_w / w
         frame = cv2.resize(frame, (target_w, int(h * scale)), interpolation=cv2.INTER_AREA)
 
     # Encode with higher quality to prevent artifacting on thin objects like pasta
-    _, jpeg_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    _, jpeg_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
     b64_image = base64.b64encode(jpeg_buf.tobytes()).decode('utf-8')
     t_encode = _time.time()
 
@@ -395,27 +457,33 @@ def vision_check():
         contents.append({"inline_data": {"mime_type": "image/jpeg", "data": decode_b64(b64_ex)}})
 
     # Add Live target - Allow a quick 1-sentence deduction before answering
-    if true_examples or false_examples:
+    if reference_image:
+        contents.append("Here is Image A (Reference frame):")
+        contents.append({"inline_data": {"mime_type": "image/jpeg", "data": decode_b64(reference_image)}})
+        contents.append("Here is Image B (Current Live frame):")
+        contents.append({"inline_data": {"mime_type": "image/jpeg", "data": b64_image}})
+    else:
+        contents.append({
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": b64_image
+            }
+        })
+        
+    if true_examples or false_examples or reference_image:
         contents.append(f"Instruction: {prompt}\nBased on the examples above, evaluate the live image. Give a 1-sentence reasoning of what you observe, then conclude strictly with either 'FINAL: TRUE' or 'FINAL: FALSE'.")
     else:
         contents.append(f"Instruction: {prompt}\nGive a 1-sentence reasoning of what you observe, then conclude strictly with either 'FINAL: TRUE' or 'FINAL: FALSE'.")
-        
-    contents.append({
-        "inline_data": {
-            "mime_type": "image/jpeg",
-            "data": b64_image
-        }
-    })
 
-    max_api_retries = 3
+    max_api_retries = 5
     for attempt in range(max_api_retries):
         try:
             response = gemini_client.models.generate_content(
                 model=config.GEMINI_MODEL,
                 contents=contents,
                 config={
-                    "thinking_config": {"thinking_budget": 0},
-                    "max_output_tokens": 50, # Enough for 1 sentence + conclusion
+                    "thinking_config": {"thinking_budget": 0},  
+                    "max_output_tokens": 1500,
                 }
             )
             t_api = _time.time()
@@ -432,9 +500,14 @@ def vision_check():
                 'image': f'data:image/jpeg;base64,{b64_image}'
             })
         except Exception as e:
-            if attempt < max_api_retries - 1:
+            err_str = str(e).lower()
+            if attempt < max_api_retries - 1 and ("503" in err_str or "429" in err_str or "high demand" in err_str or "overloaded" in err_str):
+                backoff = 2.0 * (2 ** attempt)  # 2s, 4s, 8s, 16s
+                print(f"[VISION CHECK] High Demand/Rate Limit on attempt {attempt+1} ({e}). Retrying in {backoff}s...")
+                _time.sleep(backoff)
+            elif attempt < max_api_retries - 1:
                 backoff = 1.0 * (attempt + 1)
-                print(f"[VISION CHECK] API overload/failure on attempt {attempt+1} ({e}). Retrying in {backoff}s...")
+                print(f"[VISION CHECK] API failure on attempt {attempt+1} ({e}). Retrying in {backoff}s...")
                 _time.sleep(backoff)
             else:
                 print(f"[VISION CHECK] FAILED fully after {max_api_retries} attempts: {type(e).__name__}: {e}")

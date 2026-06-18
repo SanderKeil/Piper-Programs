@@ -129,6 +129,9 @@
                 <button class="secondary" onclick="addVisionCheck()"
                     style="background: linear-gradient(135deg, #2d5a7b, #1a3a50); border: 1px solid #3a7ca5;">👁 Add
                     Vision Check</button>
+                <button class="secondary" onclick="addCaptureReference()"
+                    style="background: linear-gradient(135deg, #1a503a, #0b2d1e); border: 1px solid #2da560;">📸 Capture
+                    Ref</button>
                 <div style="width: 1px; background: #666; margin: 0 5px;"></div>
                 <button class="secondary" onclick="saveSequence()">Save</button>
                 <button class="secondary" onclick="document.getElementById('load-file').click()">Load</button>
@@ -171,8 +174,10 @@
                     <button id="camera-toggle-btn" class="secondary btn-sm" onclick="toggleCameraFeed()">Hide</button>
                 </div>
             </div>
-            <div id="camera-feed-container">
-                <img id="camera-feed" src="/api/video_feed" alt="Camera Feed" />
+            <div id="camera-feed-container" style="position: relative; display: inline-block;">
+                <img id="camera-feed" src="/api/video_feed" alt="Camera Feed" style="display: block; width: 100%;" />
+                <svg id="vision-overlay"
+                    style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none;"></svg>
             </div>
         </div>
 
@@ -265,6 +270,9 @@
                 if (data.success) {
                     document.getElementById('status').className = 'success';
                     document.getElementById('status').textContent = data.message;
+                    if (data.filename) {
+                        window.location.href = '/api/download_recording/' + data.filename;
+                    }
                 } else {
                     document.getElementById('status').className = 'error';
                     document.getElementById('status').textContent = data.message;

@@ -13,10 +13,11 @@ function App() {
   const [falseExamples, setFalseExamples] = useState([]);
   const [referenceFrame, setReferenceFrame] = useState(null);
 
+  const [engine, setEngine] = useState('gemini');
   const [useBbox, setUseBbox] = useState(false);
   const [bbox, setBbox] = useState({ x: 0.2, y: 0.2, w: 0.6, h: 0.6 });
   const [useThreshold, setUseThreshold] = useState(false);
-  const [threshold, setThreshold] = useState({ x1: 0, y1: 0.5, x2: 1.0, y2: 0.5 });
+  const [threshold, setThreshold] = useState({ x1: bbox.x, y1: 0.5, x2: bbox.x + bbox.w, y2: 0.5 });
 
   const [testResult, setTestResult] = useState(null);
   const [isTesting, setIsTesting] = useState(false);
@@ -56,6 +57,11 @@ function App() {
     window.addEventListener('resize', updateRenderRect);
     return () => window.removeEventListener('resize', updateRenderRect);
   }, []);
+
+  useEffect(() => {
+    const timeout = setTimeout(updateRenderRect, 50);
+    return () => clearTimeout(timeout);
+  }, [useBbox, useThreshold]);
 
   useEffect(() => {
     const handleGlobalMouseMove = (e) => {
@@ -200,7 +206,7 @@ function App() {
   };
 
   const runTest = async () => {
-    if (!apiKey) {
+    if (engine === 'gemini' && !apiKey) {
       alert("Please enter your Gemini API Key first.");
       return;
     }
@@ -213,6 +219,38 @@ function App() {
     setTestResult(null);
 
     try {
+      if (engine === 'classic_cv') {
+        const payload = {
+          engine: 'classic_cv',
+          test_image: frame,
+          prompt: prompt,
+          reference_image: referenceFrame || null,
+          use_dynamic_reference: false,
+          bbox: useBbox ? bbox : null,
+          threshold: useThreshold ? threshold : null
+        };
+        const res = await fetch('/api/vision_check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+
+        if (data.success) {
+          setTestResult({
+            text: `Classic CV Mode: ${data.raw_response}`,
+            conclusion: data.result ? 'TRUE' : 'FALSE',
+            success: true
+          });
+          if (data.image) {
+            setTestFrame(data.image);
+          }
+        } else {
+          throw new Error(data.message || "Unknown error from Classic CV");
+        }
+        return;
+      }
+
       const contents = [];
 
       const decodeB64 = (dataUrl) => dataUrl.split(',')[1];
@@ -323,14 +361,24 @@ function App() {
     <div className="app-container">
       <header className="header">
         <h1>👁 Vision Verifier Tester</h1>
-        <div className="api-key-container">
-          <label>API Key:</label>
-          <input
-            type="password"
-            placeholder="AIzaSy..."
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-          />
+        <div className="api-key-container" style={{ display: 'flex', gap: '15px', alignItems: 'center' }}>
+          <label style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
+            Engine:
+            <select value={engine} onChange={e => setEngine(e.target.value)} style={{ padding: '5px' }}>
+              <option value="gemini">Gemini 2.5 API</option>
+              <option value="classic_cv">Classic OpenCV (Local)</option>
+            </select>
+          </label>
+          <div style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
+            <label>API Key:</label>
+            <input
+              type="password"
+              placeholder="AIzaSy..."
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              disabled={engine === 'classic_cv'}
+            />
+          </div>
         </div>
       </header>
 
@@ -340,7 +388,7 @@ function App() {
           <input type="file" accept="video/*" onChange={handleVideoUpload} className="file-input" />
 
           {videoUrl && (
-            <div className="video-player-wrapper" style={{ position: 'relative', display: 'inline-block' }}>
+            <div className="video-player-wrapper" style={{ position: 'relative' }}>
               <video
                 ref={videoRef}
                 src={videoUrl}
@@ -499,7 +547,7 @@ function App() {
                   <img src={testFrame} alt="Test Frame" />
                 </div>
                 <div className="result-text">
-                  <p><strong>Gemini Output:</strong></p>
+                  <p><strong>{engine === 'gemini' ? 'Gemini 2.5' : 'Classic CV'} Output:</strong></p>
                   <blockquote>{testResult.text}</blockquote>
                 </div>
               </div>

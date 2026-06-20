@@ -631,6 +631,7 @@ async function testVisionCheck(item, resultEl) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
+                engine: item.engine || 'gemini',
                 prompt: item.prompt,
                 true_examples: item.true_examples || [],
                 false_examples: item.false_examples || [],
@@ -1268,6 +1269,37 @@ function renderRecursive(items, container, pathPrefix) {
             }
             contentCol.appendChild(refRow);
 
+            // Row 3.5: Engine Selection
+            const engineRow = document.createElement('div');
+            engineRow.style.display = 'flex';
+            engineRow.style.gap = '8px';
+            engineRow.style.padding = '5px 8px';
+            engineRow.style.marginTop = '5px';
+            engineRow.style.alignItems = 'center';
+
+            addLbl('Engine:', engineRow);
+            const engineSel = document.createElement('select');
+            engineSel.className = 'val-input';
+            engineSel.style.width = '180px';
+
+            const optGemini = document.createElement('option');
+            optGemini.value = 'gemini';
+            optGemini.textContent = 'Gemini 2.5 API';
+            const optClassic = document.createElement('option');
+            optClassic.value = 'classic_cv';
+            optClassic.textContent = 'Classic OpenCV (Local)';
+
+            engineSel.appendChild(optGemini);
+            engineSel.appendChild(optClassic);
+            engineSel.value = item.engine || 'gemini';
+            engineSel.onchange = (e) => {
+                item.engine = e.target.value;
+                saveState();
+                renderPoseList();
+            };
+            engineRow.appendChild(engineSel);
+            contentCol.appendChild(engineRow);
+
             // Row 3.75: Visual Prompts
             const visualRow = document.createElement('div');
             visualRow.style.display = 'flex';
@@ -1608,6 +1640,7 @@ async function executeVisionCheck(item) {
 
         try {
             const payload = {
+                engine: item.engine || 'gemini',
                 prompt: item.prompt,
                 true_examples: item.true_examples || [],
                 false_examples: item.false_examples || [],

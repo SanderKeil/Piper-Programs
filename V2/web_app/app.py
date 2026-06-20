@@ -397,6 +397,8 @@ def vision_check():
         return jsonify({'success': False, 'message': 'No camera available (Attempted re-init but failed)'}), 503
 
     data = request.json or {}
+    engine = data.get('engine', 'gemini')
+    test_image = data.get('test_image', None)
     prompt = data.get('prompt', '')
     true_examples = data.get('true_examples', [])
     false_examples = data.get('false_examples', [])
@@ -412,8 +414,16 @@ def vision_check():
         return jsonify({'success': False, 'message': 'No prompt provided'}), 400
 
     # Capture frame
-    with camera_lock:
-        ret, frame = camera.read()
+    if test_image:
+        import numpy as np
+        import base64
+        test_bytes = base64.b64decode(test_image.split(',')[-1] if ',' in test_image else test_image)
+        test_arr = np.frombuffer(test_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(test_arr, cv2.IMREAD_COLOR)
+        ret = True
+    else:
+        with camera_lock:
+            ret, frame = camera.read()
         
     # Second-chance recovery if frame read failed (e.g. camera unplugged mid-session)
     if not ret:
@@ -425,8 +435,13 @@ def vision_check():
     if not ret:
         return jsonify({'success': False, 'message': 'Failed to capture frame (Camera might be disconnected)'}), 500
 
-    frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-    frame = apply_visual_prompting(frame, bbox, threshold)
+    if not test_image:
+        frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+
+    # Do NOT draw visual prompting yet if we use classic_cv, 
+    # to avoid thick lines severing internal pasta contour detection logic.
+    if engine != 'classic_cv':
+        frame = apply_visual_prompting(frame, bbox, threshold)
 
     # Downscale to 1080p wide to preserve fine details (like tiny gaps) without maxing out payloads
     h, w = frame.shape[:2]
@@ -435,10 +450,87 @@ def vision_check():
         scale = target_w / w
         frame = cv2.resize(frame, (target_w, int(h * scale)), interpolation=cv2.INTER_AREA)
 
-    # Encode with higher quality to prevent artifacting on thin objects like pasta
-    _, jpeg_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-    b64_image = base64.b64encode(jpeg_buf.tobytes()).decode('utf-8')
-    t_encode = _time.time()
+    if engine != 'classic_cv':
+        # Encode with higher quality to prevent artifacting on thin objects like pasta
+        _, jpeg_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        b64_image = base64.b64encode(jpeg_buf.tobytes()).decode('utf-8')
+        t_encode = _time.time()
+        
+    if engine == 'classic_cv':
+        if not reference_image:
+            return jsonify({'success': False, 'message': 'Classic CV Engine requires a Reference Image!'}), 400
+            
+        import numpy as np
+        bg_bytes = base64.b64decode(reference_image.split(',')[-1] if ',' in reference_image else reference_image)
+        bg_arr = np.frombuffer(bg_bytes, dtype=np.uint8)
+        bg_frame = cv2.imdecode(bg_arr, cv2.IMREAD_COLOR)
+
+        if bg_frame.shape != frame.shape:
+            bg_frame = cv2.resize(bg_frame, (frame.shape[1], frame.shape[0]))
+            
+        gray_bg = cv2.cvtColor(bg_frame, cv2.COLOR_BGR2GRAY)
+        gray_bg = cv2.GaussianBlur(gray_bg, (21, 21), 0)
+        gray_curr = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray_curr = cv2.GaussianBlur(gray_curr, (21, 21), 0)
+        
+        diff = cv2.absdiff(gray_bg, gray_curr)
+        thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)[1]
+        thresh = cv2.dilate(thresh, None, iterations=2)
+        
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        lower_pasta = np.array([15, 40, 140])
+        upper_pasta = np.array([45, 255, 255])
+        color_mask = cv2.inRange(hsv, lower_pasta, upper_pasta)
+        
+        combined = cv2.bitwise_and(thresh, color_mask)
+        contours, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        h_max, w_max = frame.shape[:2]
+        target_y = int(float(threshold.get("y1", 0.5)) * h_max) if threshold else h_max // 2
+        
+        highest_y = 0
+        tip_pt = None
+        for c in contours:
+            if cv2.contourArea(c) < 300: continue
+            (x, y, w_c, h_c) = cv2.boundingRect(c)
+            if y < h_max * 0.1: continue
+            
+            # Enforce bounding box isolation!
+            if bbox:
+                bx = float(bbox.get("x", 0)) * w_max
+                by = float(bbox.get("y", 0)) * h_max
+                bw = float(bbox.get("w", 1.0)) * w_max
+                bh = float(bbox.get("h", 1.0)) * h_max
+                
+                # If contour is completely outside the box, ignore it
+                if x > bx + bw or x + w_c < bx or y > by + bh or y + h_c < by:
+                    continue
+                    
+            if y + h_c > highest_y:
+                highest_y = y + h_c
+                tip_pt = (x + w_c//2, highest_y)
+                
+        result = bool(highest_y > target_y)
+        
+        # Now draw visual prompting onto the frame for the result image
+        frame = apply_visual_prompting(frame, bbox, threshold)
+        
+        if tip_pt:
+            cv2.circle(frame, tip_pt, 15, (0, 0, 255) if result else (0, 255, 0), -1)
+            
+        cv2.line(frame, (0, target_y), (w_max, target_y), (0, 0, 255) if result else (0, 255, 0), 4)
+        
+        _, jpeg_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        b64_out = base64.b64encode(jpeg_buf.tobytes()).decode('utf-8')
+        
+        total_time = _time.time() - t_start
+        print(f"[VISION CHECK] Classic CV OK in {total_time:.2f}s -> {result}")
+        return jsonify({
+            'success': True,
+            'result': result,
+            'raw_response': f"Local OpenCV Extractor. Tip at Y: {highest_y}, Threshold: {target_y}",
+            'image': f'data:image/jpeg;base64,{b64_out}'
+        })
 
     # Build Gemini request
     contents = []
